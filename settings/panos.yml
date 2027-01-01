@@ -1,0 +1,18 @@
+# Settings for Palo Alto integration tests: ./parallel-test --settings settings/panos.yml ...
+#
+# plugin: added to every test with --plugin
+# set:    dotted topology keys, passed to netlab create as -s key=value
+#         * scalars only, no '=' in keys or values
+#         * the node name in nodes.X... may be a wildcard: nodes.dut*... applies to every
+#           matching node (dut, dut_a, dut2, ...); tests without a matching node skip the setting
+# plugin: [ files ]
+set:
+  defaults.device: panos
+  defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:11.2.5
+  # defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:10.2.10
+  defaults.providers.clab.healthy_timeout: 1200 # wait for the container to become healthy
+  defaults.providers.clab.ssh_timeout: 600 # wait for SSH to become available
+  nodes.dut.loopback: true
+  # send any custom commands to the dut devices, needs the plugin: [files]
+  # nodes.dut*.config.inline: |
+    # same-security-traffic permit inter-interface
