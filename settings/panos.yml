@@ -5,14 +5,33 @@
 #         * scalars only, no '=' in keys or values
 #         * the node name in nodes.X... may be a wildcard: nodes.dut*... applies to every
 #           matching node (dut, dut_a, dut2, ...); tests without a matching node skip the setting
-# plugin: [ files ]
+# variants: every test runs once per variant, with these values added to 'set' (the variant wins)
+#         * --variant 11.2-are,10.2-legacy runs only some of them
+#         * 'set' values still apply to every variant: keep what differs out of 'set', and state it in each variant
+plugin: [ files ]
 set:
   defaults.device: panos
-  defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:11.2.5
-  # defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:10.2.10
   defaults.providers.clab.healthy_timeout: 1200 # wait for the container to become healthy
   defaults.providers.clab.ssh_timeout: 600 # wait for SSH to become available
-  nodes.dut.loopback: true
+  nodes.dut*.clab.env.CLAB_MGMT_PASSTHROUGH: "true"
   # send any custom commands to the dut devices, needs the plugin: [files]
-  # nodes.dut*.config.inline: |
-    # same-security-traffic permit inter-interface
+  # Answer ping on all interfaces: PAN-OS needs a management profile on each of them
+  nodes.dut*.config.inline: |
+    set network profiles interface-management-profile PING ping yes
+    {% if loopback.ipv4 is defined %}
+    set network interface loopback units {{ loopback.ifname }} interface-management-profile PING
+    {% endif %}
+    {% for intf in interfaces if intf.ipv4 is defined and intf.ipv4 is string %}
+    set network interface {{ 'loopback units ' ~ intf.ifname if intf.virtual_interface is defined else 'ethernet ' ~ intf.ifname ~ ' layer3' }} interface-management-profile PING
+    {% endfor %}
+
+variants:
+  11.2-are:
+    defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:11.2.5
+    nodes.dut*.panos.advanced_routing: true
+  11.2-legacy:
+    defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:11.2.5
+    nodes.dut*.panos.advanced_routing: false
+  10.2-legacy: # Advanced Routing needs PAN-OS 11.0 or later
+    defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:10.2.10
+    nodes.dut*.panos.advanced_routing: false
