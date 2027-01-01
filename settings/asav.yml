@@ -8,12 +8,21 @@
 plugin: [ files ]
 set:
   defaults.device: asav
-  # defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-18-1 # does not support Loopback
-  defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-20-2-2
-  # defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-24-1
+  # defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-20-2-2
   defaults.providers.clab.healthy_timeout: 1400 # wait for the container to become healthy
   defaults.providers.clab.ssh_timeout: 600 # wait for SSH to become available
-  nodes.dut.loopback: true
+  # nodes.dut.loopback: true
   # ASAv drops traffic between interfaces with the same security level by default
   nodes.dut*.config.inline: |
     same-security-traffic permit inter-interface
+
+variants:
+  9-18-1:
+    defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-18-1 # does not support Loopback
+    nodes.dut.loopback: false
+  9-20-2-2:
+    defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-20-2-2
+    nodes.dut.loopback: true
+  9-24-1:
+    defaults.devices.asav.clab.image: vrnetlab/cisco_asav:9-24-1
+    nodes.dut.loopback: true

@@ -11,6 +11,9 @@
 #
 # Every run also appends one line per test to --logdir/history.tsv
 #
+# When a settings file has 'variants' (e.g. several images or device modes), every test runs once per
+# variant, with that variant's values added to the common 'set' values
+#
 
 import argparse
 import datetime
@@ -41,11 +44,23 @@ RESERVED_IDS = {121}                # 192.168.121.0/24 is the default netlab man
 DEFAULT_LOCK = '~/.netlab/lab.lock'
 LAB_STATUS_FILE = 'netlab-status.yaml'           # Per-lab netlab status file, in the lab directory
 DEFAULT_SETTINGS = [os.path.join(SCRIPT_DIR, 'settings', 'local.yml')]    # Per-host settings, used when present
-HISTORY_FIELDS = ['date', 'run', 'device', 'provider', 'image', 'netlab', 'test', 'status', 'failed_step', 'duration', 'logs', 'reason', 'settings']
+HISTORY_FIELDS = ['date', 'run', 'device', 'provider', 'image', 'netlab', 'test', 'status', 'failed_step', 'duration', 'logs', 'reason', 'settings', 'variant']
 STATUSES = ('ok', 'warning', 'unsupported', 'fail', 'aborted')
 HISTORY_ORDER = ('fail', 'aborted', 'warning', 'ok', 'unsupported')   # Order of a run's rows in history.tsv
 UNSUPPORTED_ERRORS = ('IncorrectValue', 'IncorrectAttr', 'IncorrectType')  # netlab's "device can't do that" categories
+VARIANT_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')   # Used as a folder name
 ERROR_LINE = re.compile(r'^([A-Z][A-Za-z]+) in [\w.]+: ')
+
+
+class Variant(typing.NamedTuple):
+  """Settings a test runs with. Without 'variants' in the settings files: a single one, without a name"""
+  name: str
+  settings: typing.List[str]                      # 'key=value' in the order they apply: files, variant, CLI -s
+  image: str
+  image_source: str
+
+
+Run = typing.Tuple[str, Variant]                  # A test file and the variant to run it with
 
 print_lock = threading.Lock()
 run_log: typing.Optional[typing.TextIO] = None
@@ -86,6 +101,9 @@ def parse_args() -> argparse.Namespace:
                  help='Extra netlab create --set parameter (can be repeated, applied after --settings files)')
   p.add_argument('--settings', dest='settings_files', action='append', default=[],
                  help='YAML file with extra plugins and --set values for every test (can be repeated)')
+  p.add_argument('--variant', dest='variant_filter', action='append', default=[],
+                 help='Only run these variants of the settings file (comma-separated, can be repeated; '
+                      'default: all of them)')
   p.add_argument('--no-default-settings', action='store_true',
                  help='Do not include settings/local.yml automatically')
   p.add_argument('-j', '--jobs', type=int, default=3, help='Number of labs running at the same time (default: 3)')
@@ -157,8 +175,11 @@ def resolve_run_dir(args: argparse.Namespace, run: str) -> str:
   sys.exit(f"Cannot find run {run}: expected a run name in {args.logdir}, 'latest', or a run folder with results.yaml")
 
 
-def tests_from_run(args: argparse.Namespace) -> typing.List[str]:
-  """Tests of a previous run, filtered by status (--only)"""
+def runs_from_run(args: argparse.Namespace, variants: typing.List[Variant]) -> typing.List[Run]:
+  """
+  Tests of a previous run, filtered by status (--only), each with the variant it ran with.
+  Tests that ran without a variant run with every selected one
+  """
   run_dir = resolve_run_dir(args, args.from_run)
   with open(os.path.join(run_dir, 'results.yaml')) as f:
     results = yaml.safe_load(f) or []
@@ -174,17 +195,24 @@ def tests_from_run(args: argparse.Namespace) -> typing.List[str]:
   unknown = only - set(STATUSES)
   if unknown:
     sys.exit(f"--only: unknown status {', '.join(sorted(unknown))} (valid: {', '.join(STATUSES)})")
-  tests = []
+  by_name = {v.name: v for v in variants}
+  runs: typing.List[Run] = []
   for r in results:
     if r.get('status') not in only:
+      continue
+    variant = r.get('variant', '')
+    if variant and variant not in by_name:
+      if variant not in args.variants:            # Else: left out by --variant
+        print(f"Warning: {r['test']} ran with variant {variant}, which isn't in the settings files, skipped",
+              file=sys.stderr)
       continue
     path = r.get('path') or next((t for t in run_tests if t.endswith('/' + r['test'])), None)
     if not path or not os.path.isfile(path):
       print(f"Warning: cannot find test {r['test']} from run {os.path.basename(run_dir)}, skipped", file=sys.stderr)
       continue
-    tests.append(path)
-  print(f"{len(tests)} test(s) from run {os.path.basename(run_dir)} with status {', '.join(sorted(only))}")
-  return tests
+    runs += [(path, v) for v in ([by_name[variant]] if variant else variants)]
+  print(f"{len(runs)} test run(s) from run {os.path.basename(run_dir)} with status {', '.join(sorted(only))}")
+  return runs
 
 
 def running_ml_labs() -> typing.Dict[int, str]:
@@ -392,9 +420,11 @@ def load_settings(args: argparse.Namespace) -> None:
   """
   Read settings files into args.extra_plugins and args.all_settings (list of 'key=value').
   Order: default settings (local.yml, when present), --settings files, then CLI -s values.
-  The last 'netlab:' key found is kept in args.settings_netlab as (path, file name)
+  The last 'netlab:' key found is kept in args.settings_netlab as (path, file name).
+  'variants' (in one of the files only) are kept in args.variants: name -> list of 'key=value'
   """
   args.settings_netlab = None
+  args.variants, args.variants_file = {}, ''
   defaults = [] if args.no_default_settings else [f for f in DEFAULT_SETTINGS if os.path.exists(f)]
   files = []
   for fname in defaults + args.settings_files:     # Each file once, even if also given with --settings
@@ -408,8 +438,8 @@ def load_settings(args: argparse.Namespace) -> None:
         data = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError) as ex:
       sys.exit(f'Cannot read settings file {fname}: {ex}')
-    if not isinstance(data, dict) or set(data) - {'plugin', 'set', 'netlab'}:
-      sys.exit(f"{fname}: expected a dictionary with 'netlab', 'plugin' and/or 'set' keys")
+    if not isinstance(data, dict) or set(data) - {'plugin', 'set', 'netlab', 'variants'}:
+      sys.exit(f"{fname}: expected a dictionary with 'netlab', 'plugin', 'set' and/or 'variants' keys")
     if 'netlab' in data:
       if not isinstance(data['netlab'], str) or not data['netlab']:
         sys.exit(f'{fname}: netlab must be the path of a netlab git clone or executable')
@@ -428,6 +458,9 @@ def load_settings(args: argparse.Namespace) -> None:
     args.settings_sources += [os.path.basename(fname)] * len(values)
     args.settings_data.append({'file': os.path.abspath(fname), 'netlab': data.get('netlab'),
                                'plugin': plugins, 'set': values})
+    if data.get('variants') is not None:
+      load_variants(args, fname, data['variants'])
+      args.settings_data[-1]['variants'] = data['variants']
   for s in args.settings:
     if s.count('=') != 1:
       sys.exit(f"-s {s}: expected exactly one '=' (netlab -s splits on every '=')")
@@ -435,7 +468,59 @@ def load_settings(args: argparse.Namespace) -> None:
   args.settings_sources += ['-s'] * len(args.settings)
 
 
-def effective_image(args: argparse.Namespace) -> typing.Tuple[str, str]:
+def load_variants(args: argparse.Namespace, fname: str, variants: typing.Any) -> None:
+  """Read the 'variants' of a settings file into args.variants"""
+  if args.variants:
+    sys.exit(f'{fname}: variants are already defined in {args.variants_file}, only one settings file can have them')
+  if not isinstance(variants, dict) or not variants:
+    sys.exit(f'{fname}: variants must be a dictionary of variant names')
+  for name, values in variants.items():
+    name = str(name)
+    values = {} if values is None else values
+    if not VARIANT_NAME.match(name):
+      sys.exit(f"{fname}: invalid variant name '{name}' (use letters, digits, '.', '_' and '-')")
+    if name in args.variants:                     # e.g. 11.2 and '11.2'
+      sys.exit(f"{fname}: variant '{name}' is defined twice")
+    if not isinstance(values, dict):
+      sys.exit(f'{fname}: variant {name} must be a dictionary of dotted keys and values')
+    if 'defaults.device' in values:
+      sys.exit(f"{fname}: variant {name} can't change defaults.device, a run tests one device type")
+    args.variants[name] = [cli_value(str(k), v, f'{fname} (variant {name})') for k, v in values.items()]
+  args.variants_file = os.path.basename(fname)
+
+
+def select_variants(args: argparse.Namespace) -> typing.List[Variant]:
+  """Variants to run: all those of the settings file, or those given with --variant"""
+  wanted = {n.strip() for v in args.variant_filter for n in v.split(',') if n.strip()}
+  if wanted and not args.variants:
+    sys.exit("--variant: the settings files don't define any variants")
+  if wanted - set(args.variants):
+    sys.exit(f"--variant: unknown variant {', '.join(sorted(wanted - set(args.variants)))} "
+             f"(valid: {', '.join(args.variants)})")
+  names = [n for n in args.variants if not wanted or n in wanted]
+  if len(names) > 1:                              # It would replace the image of every variant
+    images = device_image_keys(args)
+    if args.image or any(s.split('=', 1)[0] in images for s in args.settings):
+      sys.exit(f"The image given with {'-i' if args.image else '-s'} would replace the image of all variants "
+               f"({', '.join(names)}): select one with --variant")
+  first_cli = len(args.all_settings) - len(args.settings)     # Variant values go between the files and CLI -s
+  result = []
+  for name in names or ['']:
+    values = args.variants.get(name, [])
+    settings = args.all_settings[:first_cli] + values + args.all_settings[first_cli:]
+    sources = (args.settings_sources[:first_cli] + [f'{args.variants_file} variant {name}'] * len(values) +
+               args.settings_sources[first_cli:])
+    result.append(Variant(name, settings, *effective_image(args, settings, sources)))
+  return result
+
+
+def device_image_keys(args: argparse.Namespace) -> typing.Tuple[str, str]:
+  """Settings of the image of the device under test, the one that wins first"""
+  return f'defaults.devices.{args.device}.{args.provider}.image', f'defaults.devices.{args.device}.image'
+
+
+def effective_image(args: argparse.Namespace, settings: typing.List[str],
+                    sources: typing.List[str]) -> typing.Tuple[str, str]:
   """
   Image the device under test really runs, and where it comes from. Same precedence as netlab
   create: -i (passed last), then the last provider-specific, then the last generic device image
@@ -443,8 +528,8 @@ def effective_image(args: argparse.Namespace) -> typing.Tuple[str, str]:
   """
   if args.image:
     return args.image, '-i'
-  for key in (f'defaults.devices.{args.device}.{args.provider}.image', f'defaults.devices.{args.device}.image'):
-    for s, src in reversed(list(zip(args.all_settings, args.settings_sources))):
+  for key in device_image_keys(args):
+    for s, src in reversed(list(zip(settings, sources))):
       k, v = s.split('=', 1)
       if k == key:
         return v, src
@@ -524,18 +609,46 @@ def cleanup(labdir: str, logdir: str, args: argparse.Namespace) -> bool:
   return run_step(cmd, labdir, os.path.join(logdir, 'down.log'), interruptible=False) == 0
 
 
-def run_test(test: str, args: argparse.Namespace, pool: 'queue.Queue[int]') -> dict:
+def failed_checks(logfile: str) -> typing.Dict[str, typing.List[str]]:
+  """Names of the validation tests that failed or ended with a warning, from validate.log"""
+  found: typing.Dict[str, typing.List[str]] = {'fail': [], 'warning': []}
+  check = ''
+  try:
+    with open(logfile) as f:
+      for line in f:
+        m = re.match(r'\[([^]]+)\]', line)
+        if not m:                                 # An empty line ends the results of a validation test
+          check = check if line.strip() else ''
+        elif m.group(1) in ('FAIL', 'WARNING'):
+          names = found['fail' if m.group(1) == 'FAIL' else 'warning']
+          if check and check not in names:
+            names.append(check)
+        elif m.group(1) not in ('PASS', 'INFO', 'SKIPPED'):
+          check = m.group(1)
+  except OSError:
+    pass
+  return found
+
+
+def test_name(test: str) -> str:
+  return f'{os.path.basename(os.path.dirname(test))}/{os.path.basename(test)}'
+
+
+def run_test(test: str, variant: Variant, args: argparse.Namespace, pool: 'queue.Queue[int]') -> dict:
   suite = os.path.basename(os.path.dirname(test))
-  name = f'{suite}/{os.path.basename(test)}'
+  name = test_name(test)
   short = f"{suite}-{os.path.basename(test).removesuffix('.yml')}"
   result: dict = {'test': name, '_timestamp': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}
+  if variant.name:
+    result['variant'] = variant.name
+    name = f'{name} ({variant.name})'             # On screen and in unsupported.log
   if stop_event.is_set():
     result['status'] = 'aborted'
     return result
 
   lab_id = pool.get()
-  labdir = os.path.join(args.run_workdir, short)
-  logdir = os.path.join(args.run_logdir, short)
+  labdir = os.path.join(args.run_workdir, variant.name, short)     # No variant: <run>/<test>
+  logdir = os.path.join(args.run_logdir, variant.name, short)
   os.makedirs(labdir, exist_ok=True)
   os.makedirs(logdir, exist_ok=True)
   result.update(id=lab_id, logs=logdir, path=test)
@@ -587,7 +700,7 @@ def run_test(test: str, args: argparse.Namespace, pool: 'queue.Queue[int]') -> d
     create += ['-s', f'defaults.lab_status_file={os.path.join(labdir, LAB_STATUS_FILE)}']
   for p in args.extra_plugins:
     create += ['--plugin', p]
-  settings, notes = settings_for_test(test, args.all_settings)
+  settings, notes = settings_for_test(test, variant.settings)
   for s in settings:
     create += ['-s', s]
   for note in notes:
@@ -649,6 +762,9 @@ def run_test(test: str, args: argparse.Namespace, pool: 'queue.Queue[int]') -> d
   log_status = {0: True, 2: 'skipped', 3: 'warning'}.get(rc, False)
   result['validate'] = log_status
   log(f"[{lab_id}] {name}: validate {failed() if log_status is False else log_status}")
+  checks = failed_checks(step_log('validate'))
+  if rc == 3 or log_status is False:
+    result.update({f'{k}_checks': v for k, v in checks.items() if v})
   if rc in (0, 2):
     return finish('ok')
   if rc == 3:
@@ -682,32 +798,73 @@ def sudo_keepalive() -> None:
     subprocess.run(['sudo', '-n', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def write_reports(results: typing.List[dict], args: argparse.Namespace, info: dict) -> str:
-  results = sorted(results, key=lambda r: r['test'])
+def variant_grid(tested: typing.List[dict], results: typing.List[dict], names: typing.List[str]) -> typing.List[str]:
+  """Status of every test that ran with at least one variant: one line per test, one column per variant"""
+  status = {(r['test'], r.get('variant', '')): r['status'] for r in results}
+  width = [max(len(n), 11) for n in names]
+  lines = [f"{'test':<40} " + ' '.join(f'{n:<{w}}' for n, w in zip(names, width)).rstrip()]
+  for test in sorted({r['test'] for r in tested}):
+    lines.append(f'{test:<40} ' + ' '.join(f"{status.get((test, n), '-'):<{w}}" for n, w in zip(names, width)).rstrip())
+  return lines
+
+
+def checks_summary(tested: typing.List[dict], names: typing.List[str]) -> typing.List[str]:
+  """Failed validation tests, variants with the same ones on one line: a difference between variants stands out"""
+  lines = []
+  for kind, title in (('fail_checks', 'Failed checks:'), ('warning_checks', 'Checks with warnings:')):
+    groups: typing.Dict[typing.Tuple[str, str], typing.List[str]] = {}
+    for r in tested:
+      if r.get(kind):
+        groups.setdefault((r['test'], ', '.join(r[kind])), []).append(r.get('variant', ''))
+    if not groups:
+      continue
+    lines += ['', title]
+    for (test, checks), found in sorted(groups.items()):
+      where = '' if len(names) < 2 else ' (all variants)' if len(found) == len(names) else f" ({', '.join(found)})"
+      lines.append(f'  {test:<38} {checks}{where}')
+  return lines
+
+
+def write_reports(results: typing.List[dict], args: argparse.Namespace, info: dict,
+                  variants: typing.List[Variant]) -> str:
+  names = [v.name for v in variants if v.name]
+  by_name = {v.name: v for v in variants}
+  def order(r: dict) -> typing.Tuple[str, int]:   # By test, then variants as in the settings file
+    return r['test'], names.index(r['variant']) if 'variant' in r else 0
+
+  results = sorted(results, key=order)
   with open(os.path.join(args.run_logdir, 'results.yaml'), 'w') as f:
     yaml.safe_dump(results, f, sort_keys=False)
 
-  header = (f"Run {info['run']}  device={info['device']}  image={info['image']} (from {args.image_source})"
+  image = '' if names else f"  image={variants[0].image} (from {variants[0].image_source})"
+  header = (f"Run {info['run']}  device={info['device']}{image}"
             f"  netlab={info['netlab']}" + (f"  settings={info['settings']}" if info['settings'] else ''))
+  header += ''.join(f'\n  {v.name}: image={v.image}' for v in variants if v.name)
   tested = [r for r in results if r['status'] != 'unsupported']
   unsupported = [r for r in results if r['status'] == 'unsupported']
 
   # summary.txt: only the tests that ran, so the interesting results aren't lost among unsupported ones
   # Sorted by status (same order as history.tsv), then test: what needs work is grouped at the top
   rank = {s: i for i, s in enumerate(HISTORY_ORDER)}
-  lines = [header, '', f"{'test':<40} {'id':>4} {'status':<11} {'time':>6}  steps"]
-  for r in sorted(tested, key=lambda r: (rank.get(r['status'], len(rank)), r['test'])):
+  lines = [header, '']
+  if names and tested:
+    lines += variant_grid(tested, results, names) + ['']
+  w = max([len(n) for n in names] + [7]) if names else 0
+  v_col = (lambda v: f'{v:<{w}} ') if names else (lambda v: '')
+  lines.append(f"{'test':<40} {v_col('variant')}{'id':>4} {'status':<11} {'time':>6}  steps")
+  for r in sorted(tested, key=lambda r: (rank.get(r['status'], len(rank)), order(r))):
     steps = ' '.join(f'{k}={r[k]}' for k in ('create', 'up', 'config', 'validate', 'cleanup') if k in r)
-    lines.append(f"{r['test']:<40} {r.get('id', '-'):>4} {r['status']:<11} {r.get('duration', 0):>5}s  {steps}")
+    lines.append(f"{r['test']:<40} {v_col(r.get('variant', ''))}{r.get('id', '-'):>4} {r['status']:<11} {r.get('duration', 0):>5}s  {steps}")
   if not tested:
     lines.append('(no test ran: all were unsupported)')
   counts = {s: sum(1 for r in results if r['status'] == s) for s in STATUSES}
   lines += ['', '  '.join(f'{k}: {v}' for k, v in counts.items() if v)]
+  lines += checks_summary(tested, names)
   failed = [r for r in tested if r['status'] == 'fail' and r.get('failed_step')]
   if failed:
     step_log = {'config': 'initial'}               # config step is logged in initial.log
     lines += ['', 'Failed (log to read):']
-    lines += [f"  {r['test']:<38} {r['failed_step']:<9} {os.path.join(r['logs'], step_log.get(r['failed_step'], r['failed_step']) + '.log')}"
+    lines += [f"  {r['test']:<38} {v_col(r.get('variant', ''))}{r['failed_step']:<9} {os.path.join(r['logs'], step_log.get(r['failed_step'], r['failed_step']) + '.log')}"
               for r in failed]
   if unsupported:
     lines += ['', f"{len(unsupported)} unsupported test(s), see {os.path.join(args.run_logdir, 'unsupported.txt')}"]
@@ -719,8 +876,8 @@ def write_reports(results: typing.List[dict], args: argparse.Namespace, info: di
   if unsupported:
     u_lines = [header, '', f'{len(unsupported)} test(s) netlab cannot build for {info["device"]} '
                f'(full create.log of each: unsupported.log):', '']
-    for r in sorted(unsupported, key=lambda r: (r.get('reason', ''), r['test'])):
-      u_lines.append(f"{r['test']:<40} {r.get('reason', '')}")
+    for r in sorted(unsupported, key=lambda r: (r.get('reason', ''), order(r))):
+      u_lines.append(f"{r['test']:<40} {v_col(r.get('variant', ''))}{r.get('reason', '')}")
     with open(os.path.join(args.run_logdir, 'unsupported.txt'), 'w') as f:
       f.write('\n'.join(u_lines) + '\n')
 
@@ -738,9 +895,10 @@ def write_reports(results: typing.List[dict], args: argparse.Namespace, info: di
     if new_file:
       f.write(header)
     # File stays chronological; within a run: status, then test
-    for r in sorted(results, key=lambda r: (rank.get(r['status'], len(rank)), r['test'])):
+    for r in sorted(results, key=lambda r: (rank.get(r['status'], len(rank)), order(r))):
       row = dict(info, test=r['test'], status=r['status'], failed_step=r.get('failed_step', ''),
                  duration=r.get('duration', ''), logs=os.path.relpath(r['logs'], args.logdir) if 'logs' in r else '',
+                 variant=r.get('variant', ''), image=by_name[r.get('variant', '')].image,
                  date=r['_timestamp'], reason=r.get('reason', '').replace('\t', ' '))
       f.write('\t'.join(str(row.get(k, '')) for k in HISTORY_FIELDS) + '\n')
 
@@ -874,14 +1032,17 @@ def main() -> None:
   if args.lock_file:
     os.makedirs(os.path.dirname(args.lock_file), exist_ok=True)
 
+  variants = select_variants(args)
   tests = collect_tests(args.tests + (all_test_dirs(args) if args.all else []), args.limit)
+  runs: typing.List[Run] = [(t, v) for t in tests for v in variants]
   if args.from_run:
-    tests += tests_from_run(args)
-  tests = list(dict.fromkeys(tests))               # Same test given twice (e.g. a file and its directory): run once
-  if not tests:
+    runs += runs_from_run(args, variants)
+  runs = list({(t, v.name): (t, v) for t, v in runs}.values())  # Same test given twice (e.g. a file and its directory): run once
+  if not runs:
     sys.exit('No tests to run')
+  tests = list(dict.fromkeys(t for t, _ in runs))
 
-  pool = build_id_pool(args, min(args.jobs, len(tests)))
+  pool = build_id_pool(args, min(args.jobs, len(runs)))
   jobs = pool.qsize()
   run_name = args.name or f"{args.device}-{time.strftime('%Y%m%d-%H%M%S')}"
   args.run_logdir = os.path.abspath(os.path.join(args.logdir, run_name))
@@ -893,15 +1054,15 @@ def main() -> None:
   os.makedirs(args.run_workdir, exist_ok=True)
   shim_dir = add_netlab_to_path(args)
 
-  image, image_source = effective_image(args)
   info = {'run': run_name, 'device': args.device, 'provider': args.provider,
-          'image': image, 'netlab': netlab_version(args),
+          'image': ', '.join(dict.fromkeys(v.image for v in variants)), 'netlab': netlab_version(args),
           'settings': ','.join(os.path.basename(f) for f in args.settings_files)}
-  args.image_source = image_source
   for fname in args.settings_files:                # Keep a copy: the file may change before the next run
     shutil.copy(fname, os.path.join(args.run_logdir, f'settings-{os.path.basename(fname)}'))
   with open(os.path.join(args.run_logdir, 'run-info.yaml'), 'w') as f:
-    yaml.safe_dump(dict(info, image_source=image_source,
+    yaml.safe_dump(dict(info, **({'variants': {v.name: {'image': v.image, 'image_source': v.image_source,
+                                                        'netlab_settings': v.settings} for v in variants}}
+                                 if args.variants else {'image_source': variants[0].image_source}),
                         netlab_path=args.netlab_exe, netlab_source=args.netlab_source,
                         command=shlex.join(sys.argv), tests=tests, jobs=jobs, lock=args.lock_file,
                         settings=args.settings_data, extra_plugins=args.extra_plugins,
@@ -909,11 +1070,16 @@ def main() -> None:
                         started=time.strftime('%Y-%m-%d %H:%M:%S')), f, sort_keys=False)
   run_log = open(os.path.join(args.run_logdir, 'run.log'), 'w')
 
-  log(f'Running {len(tests)} test(s), {jobs} at a time, multilab IDs {sorted(pool.queue)}')
+  count = f'{len(tests)} test(s)'
+  if args.variants:                               # --from-run may select a test with only some of the variants
+    equal = len(runs) == len(tests) * len(variants)
+    count += f' x {len(variants)} variant(s) = {len(runs)} run(s)' if equal else f', {len(runs)} run(s) with variants'
+  log(f'Running {count}, {jobs} at a time, multilab IDs {sorted(pool.queue)}')
   log(f'Logs: {args.run_logdir}')
   log(f"Provider lock: {args.lock_file or 'disabled'}")
   log(f"netlab: {args.netlab_exe} ({info['netlab']}, from {args.netlab_source})")
-  log(f'Image: {image} (from {image_source})')
+  for v in variants:
+    log(f"{f'Variant {v.name}: image' if v.name else 'Image:'} {v.image} (from {v.image_source})")
   if args.settings_files or args.settings:
     log(f"Settings: {', '.join(args.settings_files) or 'CLI only'}; plugins {args.extra_plugins or 'none'}; "
         f"{len(args.all_settings)} value(s)")
@@ -927,7 +1093,7 @@ def main() -> None:
   signal.signal(signal.SIGHUP, sigterm_handler)     # So does closing the terminal/tmux pane (steps run in their own sessions and would be orphaned)
   results: typing.List[dict] = []
   executor = ThreadPoolExecutor(max_workers=jobs)
-  futures = [executor.submit(run_test, t, args, pool) for t in tests]
+  futures = [executor.submit(run_test, t, v, args, pool) for t, v in runs]
   try:
     for f in futures:
       results.append(f.result())
@@ -939,9 +1105,9 @@ def main() -> None:
     interrupt_running_steps()
     try:
       results = []
-      for test, f in zip(tests, futures):
+      for (test, variant), f in zip(runs, futures):
         if f.cancelled():
-          results.append({'test': f'{os.path.basename(os.path.dirname(test))}/{os.path.basename(test)}',
+          results.append({'test': test_name(test), **({'variant': variant.name} if variant.name else {}),
                           '_timestamp': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
                           'status': 'aborted', 'reason': 'not started'})
           continue
@@ -965,15 +1131,19 @@ def main() -> None:
     executor.shutdown(wait=False)
 
   restore_terminal(saved_tty)
-  summary = write_reports(results, args, info)
+  summary = write_reports(results, args, info, variants)
   with print_lock:
     print('\n' + summary)
-    print(f'\nDetails: {args.run_logdir}/<test>/{{create,up,initial,validate,down}}.log')
+    print(f'\nDetails: {args.run_logdir}/{'<variant>/' if args.variants else ''}<test>/{{create,up,initial,validate,down}}.log')
     print(f"History: {os.path.join(args.logdir, 'history.tsv')}")
   run_log.write('\n' + summary + '\n')
   run_log.close()
 
   shutil.rmtree(shim_dir, ignore_errors=True)
+  for v in variants:                               # Empty unless a lab folder was kept
+    v_workdir = os.path.join(args.run_workdir, v.name)
+    if v.name and os.path.isdir(v_workdir) and not os.listdir(v_workdir):
+      os.rmdir(v_workdir)
   if not os.listdir(args.run_workdir):
     os.rmdir(args.run_workdir)
   if any(r['status'] in ('fail', 'aborted') for r in results):

@@ -97,7 +97,8 @@ To debug a single failure, see [Troubleshooting](#troubleshooting).
 `--from-run` takes the tests of a previous run: a run name (a folder in `logs/`), `latest`, or a
 path to a run folder. `--only` selects them by status, as a comma-separated list of `ok`,
 `warning`, `unsupported`, `fail` and `aborted`. Without `--only`, every test except `unsupported`
-is selected. You can combine `--from-run` and `--all` with explicit test files and directories; a
+is selected. With [variants](#variants-the-same-tests-with-several-images-or-modes), each test is
+only rerun with the variants that had that status. You can combine `--from-run` and `--all` with explicit test files and directories; a
 test selected twice runs once.
 
 ### Optional: see what's supported before a long run
@@ -158,6 +159,50 @@ only needs `defaults.device: eos` and `defaults.devices.eos.clab.image: ceos:4.3
 
   Both cases are noted on screen and in `results.yaml` (`settings_notes`).
 
+- **`variants`**: see the next section.
+
+### Variants: the same tests with several images or modes
+
+To run the same tests with several images or device modes, add `variants` to the settings file.
+Every test then runs once per variant. Example, from `settings/panos.yml`:
+
+```yaml
+set:                                   # common to all variants
+  defaults.device: panos
+  nodes.dut*.clab.env.CLAB_MGMT_PASSTHROUGH: "true"
+
+variants:
+  11.2-are:
+    defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:11.2.5
+    nodes.dut*.panos.advanced_routing: true
+  11.2-legacy:
+    defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:11.2.5
+    nodes.dut*.panos.advanced_routing: false
+  10.2-legacy:
+    defaults.devices.panos.clab.image: vrnetlab/paloalto_pa-vm:10.2.10
+    nodes.dut*.panos.advanced_routing: false
+```
+
+```bash
+# All variants
+./parallel-test --settings settings/panos.yml -j 6 ../netlab/tests/integration/initial
+
+# Only some of them, e.g. while debugging
+./parallel-test --settings settings/panos.yml --variant 11.2-are ../netlab/tests/integration/initial/04-mtu.yml
+```
+
+- A variant takes the same dotted keys as `set`. Its values are added to the `set` values, and win
+  when both have the same key.
+- A variant can change a `set` value but not remove it. Keep what differs between variants out of
+  `set`, and state it in every variant, even when it's `false`.
+- `-j` is the total number of labs running at the same time, all variants included. The number of
+  runs is printed at startup: `Running 10 test(s) x 3 variant(s) = 30 run(s), 6 at a time`.
+- Only one settings file can have `variants`, and a variant can't change `defaults.device`.
+- `-i` (or `-s` with the image of the device under test) is refused when several variants are
+  selected, because it would replace the image of all of them.
+
+Without `variants`, tests run once with the `set` values.
+
 ### settings/local.yml: this host's settings, included automatically
 
 Device files like `asav.yml` can be shared. `settings/local.yml` holds what is specific to one
@@ -200,8 +245,9 @@ Values are applied in this order, and the last one wins:
 
 1. `settings/local.yml` (unless `--no-default-settings`)
 2. `--settings` files, in the order given
-3. `-s` values from the command line
-4. `-d` and `-i`
+3. the variant, if the settings file has [variants](#variants-the-same-tests-with-several-images-or-modes)
+4. `-s` values from the command line
+5. `-d` and `-i`
 
 `-i` sets the default image for the whole device type, so helper nodes of the same type (e.g. eos
 helper nodes when testing eos) also run it.
@@ -236,6 +282,9 @@ logs/
         └── down.log
 ```
 
+With [variants](#variants-the-same-tests-with-several-images-or-modes), the test folders are in one
+folder per variant: `logs/<run>/<variant>/<suite>-<test>/`.
+
 Only the tests that ran get a folder. An unsupported test only has a `create.log`, so it's
 appended to the run's `unsupported.log` (under a `===== <test> (lab <id>) =====` header) and its
 folder is removed. A full `--all` run therefore keeps a few dozen test folders, not 262.
@@ -259,7 +308,8 @@ The script exits with code 1 if any test is `fail` or `aborted`.
 
 One tab-separated line per test per run. The columns are `date`, `run`, `device`, `provider`,
 `image`, `netlab` (branch@commit), `test`, `status`, `failed_step`, `duration`, `logs` (log folder
-relative to `logs/`, empty for unsupported tests), `reason` and `settings`. Because it records the
+relative to `logs/`, empty for unsupported tests), `reason`, `settings` and `variant`
+(empty without variants). Because it records the
 image and netlab commit, it shows whether a test passes on one image or branch and fails on another.
 
 The file is chronological: each run appends its lines at the end. Within a run, lines are sorted by
@@ -280,8 +330,8 @@ awk -F'\t' '$5 ~ /9-18-1/' history.tsv                                    # one 
 ### 2. One run: summary.txt and unsupported.txt
 
 `summary.txt` (also printed at the end of the run) only lists the tests that actually ran, so the
-results aren't lost among the unsupported tests. Failed tests are listed again at the end with the
-log to read:
+results aren't lost among the unsupported tests. The validation tests that failed are listed under
+the table, then the failed tests with the log to read:
 
 ```text
 Run asav-20261013-101500  device=asav  image=vrnetlab/cisco_asav:9-18-1 (from asav.yml)  netlab=asav-route-import@25a57de6bc  settings=local.yml,asav.yml
@@ -292,10 +342,25 @@ bgp/11-ipv6-ebgp.yml                       11 fail          478s  create=True up
 
 ok: 1  unsupported: 1  fail: 1
 
+Failed checks:
+  bgp/11-ipv6-ebgp.yml                   session, prefix
+
 Failed (log to read):
   bgp/11-ipv6-ebgp.yml                   validate  .../logs/asav-20261013-101500/bgp-11-ipv6-ebgp/validate.log
 
 1 unsupported test(s), see .../logs/asav-20261013-101500/unsupported.txt
+```
+
+With variants, it starts with a table that compares them, and the failed checks say which variants
+they apply to:
+
+```text
+test                                     11.2-are    11.2-legacy 10.2-legacy
+initial/04-mtu.yml                       fail        fail        fail
+ospfv2/01-network.yml                    ok          ok          ok
+
+Failed checks:
+  initial/04-mtu.yml                     v6_p1300, v6_p1400 (all variants)
 ```
 
 `unsupported.txt` lists what the device can't do, sorted by reason. The full `create.log` of each
@@ -340,8 +405,8 @@ less logs/latest/bgp-11-ipv6-ebgp/validate.log       # why validation failed
 ```
 
 `results.yaml` has every test (including unsupported ones), one entry per test, with `path`,
-`logs` (not for unsupported tests), `failed_step`, `reason`, `settings_notes`, and `labdir` when a
-lab folder was kept.
+`logs` (not for unsupported tests), `variant`, `failed_step`, `fail_checks`, `warning_checks`,
+`reason`, `settings_notes`, and `labdir` when a lab folder was kept.
 
 ## Troubleshooting
 
@@ -410,6 +475,7 @@ what's running: `docker ps --filter name=clab-ml-`.
 | `--from-run` | | Tests of a previous run: run name, `latest` or run folder |
 | `--only` | `ok,warning,fail,aborted` | With `--from-run`: statuses to select |
 | `--settings` | | Settings file (can be repeated), see [Settings files](#settings-files-one-per-device) |
+| `--variant` | all | Variants of the settings file to run, comma-separated (can be repeated), see [Variants](#variants-the-same-tests-with-several-images-or-modes) |
 | `-d, --device` | `defaults.device` from the settings | Device type to test |
 | `-i, --image` | from the settings, else netlab default | Image of the device under test (wins over everything) |
 | `-s, --set` | | Extra `netlab create -s` value (can be repeated, applied after settings files) |
@@ -465,7 +531,7 @@ if you want to see the labs in `netlab status` and run only a few at a time.
 ### Folders
 
 Each test has a log folder, `logs/<run>/<suite>-<test>/`, which is kept. It also has a lab folder,
-`/tmp/test-netlab/<run>/<suite>-<test>/`, where netlab generates `clab.yml`, the snapshot,
+`/tmp/test-netlab/<run>/<suite>-<test>/` (with variants: `<run>/<variant>/<suite>-<test>/`), where netlab generates `clab.yml`, the snapshot,
 `node_files/` and so on. The lab folder is deleted after a successful teardown, and kept with
 `--keep-failed` or when a teardown fails.
 
